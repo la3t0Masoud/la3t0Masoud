@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # 1) Overview: stars, forks, repositories, followers, etc.
+      #    METRICS_TOKEN only has public_repo + read:user, so only PUBLIC repositories are analysed.
       - name: Overview card
         uses: lowlighter/metrics@latest
         with:
@@ -28,7 +29,7 @@ jobs:
           base: header, repositories
           repositories_affiliations: owner
 
-      # 2) Languages across all your repositories (private ones included)
+      # 2) Languages across your public repositories
       - name: Languages card
         uses: lowlighter/metrics@latest
         with:
@@ -45,3 +46,69 @@ jobs:
           plugin_languages_limit: 6
           plugin_languages_details: percentage
           plugin_languages_ignored: html, css, scss
+          # Optional: hide coursework languages or specific repositories
+          # plugin_languages_ignored: html, css, scss, vhdl, verilog
+          # plugin_languages_skipped: repo-name-1, repo-name-2
+
+      # 3) Total contributions badges (all time + last year)
+      - name: Checkout metrics branch
+        uses: actions/checkout@v4
+        with:
+          ref: metrics
+          path: out
+
+      - name: Contribution counters
+        env:
+          TOKEN: ${{ secrets.METRICS_TOKEN }}
+          LOGIN: la3t0Masoud
+        run: |
+          python3 - << 'PY'
+          import json, os, datetime, urllib.request
+
+          token = os.environ["TOKEN"]
+          login = os.environ["LOGIN"]
+
+          def gql(query, variables):
+              req = urllib.request.Request(
+                  "https://api.github.com/graphql",
+                  data=json.dumps({"query": query, "variables": variables}).encode(),
+                  headers={"Authorization": "bearer " + token, "Content-Type": "application/json"},
+              )
+              return json.load(urllib.request.urlopen(req))["data"]
+
+          created = gql("query($l:String!){user(login:$l){createdAt}}", {"l": login})["user"]["createdAt"]
+          start = datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
+          now = datetime.datetime.now(datetime.timezone.utc)
+
+          q = ("query($l:String!,$f:DateTime!,$t:DateTime!){user(login:$l){"
+               "contributionsCollection(from:$f,to:$t){contributionCalendar{totalContributions}}}}")
+
+          def count(frm, to):
+              d = gql(q, {"l": login, "f": frm.isoformat(), "t": to.isoformat()})
+              return d["user"]["contributionsCollection"]["contributionCalendar"]["totalContributions"]
+
+          total, cur = 0, start
+          while cur < now:
+              nxt = min(cur + datetime.timedelta(days=365), now)
+              total += count(cur, nxt)
+              cur = nxt
+
+          last_year = count(now - datetime.timedelta(days=365), now)
+
+          def badge(label, value, path):
+              with open(path, "w") as f:
+                  json.dump({"schemaVersion": 1, "label": label, "message": str(value),
+                             "color": "2ea043", "labelColor": "24292f"}, f)
+
+          badge("Total contributions", total, "out/contributions-total.json")
+          badge("Last 12 months", last_year, "out/contributions-last-year.json")
+          print("total:", total, "last year:", last_year)
+          PY
+
+      - name: Commit badge data
+        run: |
+          cd out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add contributions-total.json contributions-last-year.json
+          git diff --cached --quiet || (git commit -m "Update contribution counters" && git push)
